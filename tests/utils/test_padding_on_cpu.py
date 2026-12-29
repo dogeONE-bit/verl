@@ -300,6 +300,52 @@ def test_no_padding_2_padding_varying_lengths():
     print("All varied length tests passed")
 
 
+@pytest.mark.parametrize("nested", [True, False])
+@pytest.mark.parametrize("tail", [(), (2, 3)])
+def test_response_gather_values_and_gradients(nested, tail):
+    """The last prompt position predicts the first response, including after an empty row."""
+    prompts = [3, 1, 2]
+    responses = [2, 0, 3]
+    width = 5
+    if nested:
+        data = TensorDict(
+            {
+                "prompts": torch.nested.as_nested_tensor([torch.zeros(n) for n in prompts], layout=torch.jagged),
+                "responses": torch.nested.as_nested_tensor([torch.zeros(n) for n in responses], layout=torch.jagged),
+            },
+            batch_size=[3],
+        )
+        tu.assign_non_tensor_data(data, "max_response_len", width)
+    else:
+        data = TensorDict(
+            {
+                "prompts": torch.zeros(3, 3),
+                "responses": torch.zeros(3, width),
+                "attention_mask": torch.tensor(
+                    [[1, 1, 1, 1, 1, 0, 0, 0], [0, 0, 1, 0, 0, 0, 0, 0], [0, 1, 1, 1, 1, 1, 0, 0]]
+                ),
+            },
+            batch_size=[3],
+        )
+    values = torch.randn(11, *tail, 2)[..., 1]  # A non-contiguous slice of packed model outputs.
+    values[[4, 5, 10]] = torch.nan  # Unused final predictions must not leak into padding.
+    values.requires_grad_()
+    packed = torch.nested.nested_tensor_from_jagged(values, torch.tensor([0, 5, 6, 11])) if nested else values
+    actual = no_padding_2_padding(packed, data)
+    expected = values.new_zeros(3, width, *tail)
+    expected[0, :2] = values[2:4]
+    expected[2, :3] = values[7:10]
+    torch.testing.assert_close(actual, expected)
+
+    grad = torch.randn_like(actual)
+    values.grad = torch.randn_like(values)
+    expected_grad = values.grad.clone()
+    expected_grad[2:4] += grad[0, :2]
+    expected_grad[7:10] += grad[2, :3]
+    actual.backward(grad)
+    torch.testing.assert_close(values.grad, expected_grad)
+
+
 def test_build_attention_mask_from_nested_uses_full_sequence_lengths():
     input_ids = torch.nested.as_nested_tensor(
         [

@@ -304,8 +304,8 @@ def no_padding_2_padding(tensor: torch.Tensor, data: TensorDict) -> torch.Tensor
     else:
         attention_mask = data["attention_mask"]
         assert not attention_mask.is_nested
-        prompt_lens = attention_mask[:, : prompt_ids.shape[1]].sum(dim=1)
-        response_lens = attention_mask[:, prompt_ids.shape[1] :].sum(dim=1)
+        prompt_lens = attention_mask[:, : prompt_ids.shape[1]].sum(dim=1, dtype=torch.long)
+        response_lens = attention_mask[:, prompt_ids.shape[1] :].sum(dim=1, dtype=torch.long)
         max_response_len = response_ids.shape[1]
 
     sequence_lens = prompt_lens + response_lens
@@ -313,16 +313,16 @@ def no_padding_2_padding(tensor: torch.Tensor, data: TensorDict) -> torch.Tensor
     assert sequence_offsets[-1].item() == values.shape[0]
     assert not prompt_lens.eq(0).any(), f"seq_offset - resp_len - 1 assumes prompt_len > 0. Got {prompt_lens}"
 
-    response_list = []
-    # Skip padding dimensions after sequence dimensions, if any.
-    skip_padding = (0, 0) * (values.ndim - 1)
-    for resp_len, seq_offset in zip(response_lens, sequence_offsets, strict=True):
-        pad_size = max_response_len - resp_len
-        # left-shift model output by one token for log_probs/values
-        response_list.append(F.pad(values[seq_offset - resp_len - 1 : seq_offset - 1], (*skip_padding, 0, pad_size)))
-
-    output = torch.stack(response_list, dim=0)
-    return output
+    # Gather all left-shifted responses together. Python slice bounds would synchronize
+    # the device for each row and each slice would backpropagate into the full packed buffer.
+    starts = (sequence_offsets - response_lens - 1).to(values.device)
+    lengths = response_lens.to(values.device).unsqueeze(1)
+    columns = torch.arange(max_response_len, device=values.device)
+    # Padding reads the unused final position of its own sequence, even for empty responses.
+    indices = starts.unsqueeze(1) + columns.minimum(lengths)
+    output = values.index_select(0, indices.flatten()).view(*indices.shape, *values.shape[1:])
+    padding = (columns >= lengths).view(*indices.shape, *([1] * (values.ndim - 1)))
+    return output.masked_fill_(padding, 0)
 
 
 def build_attention_mask_from_nested(input_ids: torch.Tensor, max_seq_len: int | None = None) -> torch.Tensor:
