@@ -14,6 +14,7 @@
 import contextlib
 import copy
 from dataclasses import dataclass
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -28,6 +29,7 @@ from verl.utils.distributed.device import get_device_name, get_torch_device
 from verl.utils.distributed.distributed import initialize_global_process_group
 from verl.utils.tensor.model import compute_position_id_with_mask, create_random_mask
 from verl.utils.tensor.padding import index_first_axis, rearrange, unpad_input
+from verl.workers.engine.fsdp.models import ulysses
 from verl.workers.engine.fsdp.models.monkey_patch import apply_monkey_patch
 from verl.workers.engine.fsdp.utils.ulysses import (
     FSDPUlyssesShardingManager,
@@ -83,6 +85,57 @@ def test_configs():
         )
 
     return configs
+
+
+@pytest.mark.parametrize("batch, kv_heads_per_rank", [(1, 2), (2, 1), (1, 0)])
+def test_ulysses_qkv_exchange(batch, kv_heads_per_rank):
+    """Check rank order, grouped/repeated KV heads and the inverse exchange in backward."""
+    if not torch.distributed.is_initialized():
+        initialize_global_process_group()
+
+    world = torch.distributed.get_world_size()
+    rank = torch.distributed.get_rank()
+    device = get_device_name()
+    seq, heads = 5 * world, 2 * world
+    kv_heads = max(1, kv_heads_per_rank * world)
+    torch.manual_seed(42)
+    full = [torch.randn(batch, seq, h, 8, device=device) for h in (heads, kv_heads, kv_heads)]
+    local = [x.chunk(world, dim=1)[rank].detach().requires_grad_() for x in full]
+    positions = torch.arange(seq, device=device).expand(batch, -1).contiguous()
+
+    def check_attention(q, k, v, mask, query_length, position_ids):
+        assert query_length == seq
+        torch.testing.assert_close(position_ids, positions)
+        for x, expected in zip((q, k, v), full, strict=True):
+            expected = expected.repeat_interleave(max(1, world // expected.size(2)), dim=2)
+            torch.testing.assert_close(x, expected.chunk(world, dim=2)[rank])
+        return (
+            q + k.repeat_interleave(q.size(2) // k.size(2), dim=2) - v.repeat_interleave(q.size(2) // v.size(2), dim=2)
+        )
+
+    previous = ulysses.get_ulysses_sequence_parallel_group()
+    set_ulysses_sequence_parallel_group(torch.distributed.group.WORLD)
+    try:
+        with (
+            patch.object(ulysses, "_flash_attention_forward", check_attention),
+            patch.object(torch.distributed, "all_to_all_single", wraps=torch.distributed.all_to_all_single) as exchange,
+        ):
+            output = ulysses._ulysses_flash_attention_forward(
+                *local, None, seq // world, position_ids=positions.chunk(world, dim=1)[rank].contiguous()
+            )
+            grad = torch.randn_like(output) * (rank + 1)
+            output.backward(grad)
+            assert exchange.call_count == 4  # QKV and attention output, once per direction
+    finally:
+        set_ulysses_sequence_parallel_group(previous)
+
+    q, k, v = local
+    repeats = heads // kv_heads
+    torch.testing.assert_close(output, q + k.repeat_interleave(repeats, dim=2) - v.repeat_interleave(repeats, dim=2))
+    torch.testing.assert_close(q.grad, grad)
+    kv_grad = grad.unflatten(2, (kv_heads, repeats)).sum(3)
+    torch.testing.assert_close(k.grad, kv_grad)
+    torch.testing.assert_close(v.grad, -kv_grad)
 
 
 def sync_model_parameters_global(layer):

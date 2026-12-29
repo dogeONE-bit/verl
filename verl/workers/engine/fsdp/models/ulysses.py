@@ -64,6 +64,25 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     return hidden_states.reshape(batch, slen, num_key_value_heads * n_rep, head_dim)
 
 
+def _gather_qkv(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, sp_size: int):
+    """Exchange the Q, K and V head shards for each peer in one collective."""
+    states = (query, key, value)
+    if (
+        query.shape[:2] != key.shape[:2]
+        or key.shape != value.shape
+        or query.size(-1) != key.size(-1)
+        or not query.dtype == key.dtype == value.dtype
+    ):
+        return tuple(gather_seq_scatter_heads(x, seq_dim=1, head_dim=2) for x in states)
+
+    # Group heads by destination *before* concatenating, including for GQA.
+    # [B, S, H, D] -> [SP, B, S, H/SP, D] -> [SP * B, S, (Hq + 2Hkv)/SP, D].
+    shards = [x.unflatten(2, (sp_size, -1)).movedim(2, 0).flatten(0, 1) for x in states]
+    packed = torch.cat(shards, dim=2)
+    gathered = gather_seq_scatter_heads(packed, seq_dim=1, head_dim=0)
+    return gathered.split([shard.size(2) for shard in shards], dim=2)
+
+
 def _ulysses_flash_attention_forward(
     query_states: torch.Tensor,
     key_states: torch.Tensor,
@@ -104,9 +123,7 @@ def _ulysses_flash_attention_forward(
         value_states = repeat_kv(value_states, repeats)
 
         # (bsz, seq_len/n, n_head, head_dim) -> (bsz, seq_len, n_head/n, head_dim)
-        query_states = gather_seq_scatter_heads(query_states, seq_dim=1, head_dim=2)
-        key_states = gather_seq_scatter_heads(key_states, seq_dim=1, head_dim=2)
-        value_states = gather_seq_scatter_heads(value_states, seq_dim=1, head_dim=2)
+        query_states, key_states, value_states = _gather_qkv(query_states, key_states, value_states, ulysses_sp_size)
 
         # TODO: all_gather position_ids because `prepare_fa2_from_position_ids` needs it; we can
         # eliminate this all_gather by passing cu_seq_lens_q/k and max_length_q/k explicitly.

@@ -143,17 +143,21 @@ def all_to_all_tensor(
 ):
     group = get_ulysses_sequence_parallel_group() if group is None else group
     seq_world_size = dist.get_world_size(group)
-    input_list = [t.contiguous() for t in torch.tensor_split(local_input, seq_world_size, scatter_dim)]
-    output_list = [torch.empty_like(input_list[0]) for _ in range(seq_world_size)]
-    comm = dist.all_to_all(output_list, input_list, group=group, async_op=async_op)
-    if async_op:
+    # Put the peer axis first so the collective can write directly into
+    # a single receive buffer. Moving it next to the gather axis is a
+    # view when gathering the packed sequence (batch size one).
+    scatter_dim = range(local_input.ndim)[scatter_dim]
+    gather_dim = range(local_input.ndim)[gather_dim]
+    send = local_input.unflatten(scatter_dim, (seq_world_size, -1)).movedim(scatter_dim, 0).contiguous()
+    recv = torch.empty_like(send)
+    comm = dist.all_to_all_single(recv, send, group=group, async_op=async_op)
 
-        def wait():
+    def finish():
+        if async_op:
             comm.wait()
-            return torch.cat(output_list, dim=gather_dim).contiguous()
+        return recv.movedim(0, gather_dim).flatten(gather_dim, gather_dim + 1).contiguous()
 
-        return wait
-    return torch.cat(output_list, dim=gather_dim).contiguous()
+    return finish if async_op else finish()
 
 
 def all_gather_tensor(local_tensor: Tensor, group: Optional[dist.ProcessGroup] = None, async_op: bool = False):
