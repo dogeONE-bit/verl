@@ -15,6 +15,7 @@
 
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from verl.trainer.distillation.tail_kl import compute_tail_bucket_kl
 from verl.workers.config import DistillationConfig, DistillationLossConfig
@@ -28,40 +29,32 @@ def _chunked_topk_log_probs(
     logits: torch.Tensor,
     topk_ids: torch.Tensor,
     chunk_size: int = 4096,
+    *,
+    recompute: bool = True,
 ) -> torch.Tensor:
-    """Compute log_softmax(logits).gather(topk_ids) without materializing [B, T, V].
+    """Gather FP32 log probabilities in chunks of packed rows.
 
-    Uses the identity:
-        log_softmax(x).gather(idx) == x.gather(idx) - logsumexp(x, keepdim=True)
-    Streams the reduction in chunks of `chunk_size` tokens along (B*T) with fp32
-    logsumexp for numerical stability.
-
-    Args:
-        logits:    [B, T, V] student logits.
-        topk_ids:  [B, T, K] indices to gather.
-        chunk_size: number of tokens per chunk; only affects memory, not numerics.
-
-    Returns:
-        [B, T, K] tensor with the same dtype as `logits`.
+    Keep the selected columns in FP32. Rounding them to BF16 can make their
+    probabilities sum to more than one and disable the tail KL gradient.
     """
-    B, T, V = logits.shape
-    K = topk_ids.shape[-1]
-    flat_logits = logits.reshape(-1, V)  # [N, V]
-    flat_topk = topk_ids.reshape(-1, K)  # [N, K]
-    N = flat_logits.shape[0]
 
-    # Edge case: empty input (e.g. fully-padded micro-batch).
-    if N == 0:
-        return torch.empty((B, T, K), dtype=logits.dtype, device=logits.device)
+    def gather_log_probs(rows, ids):
+        return F.log_softmax(rows, dim=-1, dtype=torch.float32).gather(-1, ids)
 
-    out = torch.empty((N, K), dtype=logits.dtype, device=logits.device)
-    for s in range(0, N, chunk_size):
-        e = min(s + chunk_size, N)
-        chunk_logits_fp32 = flat_logits[s:e].float()
-        log_z = torch.logsumexp(chunk_logits_fp32, dim=-1, keepdim=True)  # [c, 1]
-        chunk_topk_logits = torch.gather(chunk_logits_fp32, dim=-1, index=flat_topk[s:e])
-        out[s:e] = (chunk_topk_logits - log_z).to(logits.dtype)
-    return out.reshape(B, T, K)
+    # A single split lets autograd concatenate the input gradients once.
+    # Separate slices each allocate a full [B*T, V] gradient in backward.
+    rows = logits.flatten(0, 1).split(chunk_size)
+    indices = topk_ids.flatten(0, 1).split(chunk_size)
+    chunks = []
+    for chunk, ids in zip(rows, indices, strict=True):
+        if recompute and chunk.requires_grad and torch.is_grad_enabled():
+            # Save views of the original logits instead of retaining every
+            # chunk's FP32 vocabulary buffer until backward.
+            result = checkpoint(gather_log_probs, chunk, ids, use_reentrant=False, preserve_rng_state=False)
+        else:
+            result = gather_log_probs(chunk, ids)
+        chunks.append(result)
+    return torch.cat(chunks).reshape(topk_ids.shape)
 
 
 def kl_divergence(log_q: torch.Tensor, log_p: torch.Tensor) -> torch.Tensor:
@@ -157,11 +150,6 @@ def compute_forward_kl_topk(
     assert teacher_topk_log_probs.shape[:2] == teacher_topk_ids.shape[:2] == student_values.shape[:2]
 
     # 2. compute token-wise KL divergence across sp groups
-    # ``use_chunked_topk`` (opt-in, default off) trades latency for memory:
-    # the chunked path streams logsumexp + gather to avoid the [B, T, V]
-    # log_softmax buffer, enabling long-context (>=64K) where the default
-    # F.log_softmax path OOMs. See ``DistillationLossConfig.use_chunked_topk``
-    # for trade-offs and benchmark numbers.
     loss_config: DistillationLossConfig = config.distillation_loss
     student_topk_ids = None
     if student_topk_log_probs is None:
@@ -169,10 +157,16 @@ def compute_forward_kl_topk(
         if use_chunked_topk:
             # log_softmax is monotonic, so topk(logits) == topk(log_softmax(logits)).
             student_topk_ids = torch.topk(student_logits, k=teacher_topk_ids.shape[-1], dim=-1).indices
+            # Only distillation-only updates can safely reread logits. A concurrent
+            # policy loss can overwrite them in its in-place CE backward.
+            distillation_only = not getattr(loss_config, "use_task_rewards", True) and not getattr(
+                loss_config, "use_policy_gradient", False
+            )
             student_topk_log_probs = _chunked_topk_log_probs(
                 student_logits,
                 teacher_topk_ids,
                 chunk_size=getattr(loss_config, "chunked_topk_chunk_size", 4096),
+                recompute=distillation_only,
             )
         else:
             student_log_probs = F.log_softmax(student_logits, dim=-1)

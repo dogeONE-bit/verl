@@ -11,25 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Numerical equivalence and gradient correctness tests for the chunked
-gather-logsumexp helper added to verl/trainer/distillation/fsdp/losses.py.
-
-The helper avoids materializing the [B, T, V] log_softmax tensor (which can
-exceed 28 GB at long context with V=152064 in bf16) by computing
-log_softmax(x).gather(idx) as x.gather(idx) - logsumexp(x, keepdim=True),
-streamed in chunks along the (B*T) dimension.
-
-These tests verify:
-  1. Forward output matches torch.log_softmax(...).gather(...) exactly within
-     numerical precision (fp32 max diff ~1.9e-6 due to PyTorch's fused log_softmax
-     kernel vs explicit logsumexp; bf16/fp16 max diff = 0).
-  2. Result is independent of chunk_size (only memory/perf knob, never numerics).
-  3. Backward gradients match the reference within autograd precision (~2.4e-7).
-
-All tests run on CPU and complete in seconds.
-"""
+"""Compare chunked teacher-top-k log probabilities and gradients with dense FP32."""
 
 import os
+from types import SimpleNamespace
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
@@ -37,13 +22,13 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from verl.trainer.distillation.fsdp.losses import _chunked_topk_log_probs
+from verl.trainer.distillation.fsdp.losses import _chunked_topk_log_probs, compute_forward_kl_topk
 from verl.utils.distributed.device import get_device_name, is_device_available
 
 
 def _reference_topk_log_probs(logits: torch.Tensor, topk_ids: torch.Tensor) -> torch.Tensor:
     """Reference: standard log_softmax + gather (the pre-patch code path)."""
-    log_probs = F.log_softmax(logits, dim=-1)
+    log_probs = F.log_softmax(logits.float(), dim=-1)
     return torch.gather(log_probs, dim=-1, index=topk_ids)
 
 
@@ -59,14 +44,7 @@ def _reference_topk_log_probs(logits: torch.Tensor, topk_ids: torch.Tensor) -> t
     ],
 )
 def test_numerical_equivalence(B, T, V, K, dtype, atol):
-    """chunked output matches torch.log_softmax(...).gather(...) within tolerance.
-
-    Tests fp32 only on CPU. bf16/fp16 are tested separately on GPU
-    (see test_numerical_equivalence_low_precision_on_gpu) because PyTorch's
-    CPU log_softmax does not upcast bf16/fp16 to fp32, accumulating ~8e-3
-    error that has nothing to do with our chunked implementation - it is
-    the precision floor of bf16/fp16 mantissa on CPU.
-    """
+    """Use realistic vocabulary sizes as well as small regression cases."""
     torch.manual_seed(42)
     logits = torch.randn(B, T, V, dtype=dtype)
     topk_ids = torch.randint(0, V, (B, T, K))
@@ -82,17 +60,9 @@ def test_numerical_equivalence(B, T, V, K, dtype, atol):
 
 
 @pytest.mark.skipif(not is_device_available(), reason="GPU-only test for low-precision dtypes")
-@pytest.mark.parametrize(
-    "dtype,atol",
-    [
-        # On GPU, fused log_softmax kernel internally upcasts to fp32, so
-        # bf16/fp16 outputs are nearly identical to our chunked implementation.
-        (torch.bfloat16, 5e-3),
-        (torch.float16, 1e-3),
-    ],
-)
-def test_numerical_equivalence_low_precision_on_gpu(dtype, atol):
-    """Verify bf16/fp16 equivalence on GPU (where fused log_softmax upcasts)."""
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_numerical_equivalence_low_precision_on_gpu(dtype):
+    """The reference upcasts before normalization, as under CUDA autocast."""
     torch.manual_seed(42)
     B, T, V, K = 2, 64, 152064, 64
     logits = torch.randn(B, T, V, dtype=dtype, device=get_device_name())
@@ -101,10 +71,7 @@ def test_numerical_equivalence_low_precision_on_gpu(dtype, atol):
     ref = _reference_topk_log_probs(logits, topk_ids)
     out = _chunked_topk_log_probs(logits, topk_ids, chunk_size=4096)
 
-    max_diff = (ref - out).abs().max().item()
-    assert max_diff <= atol, (
-        f"Numerical mismatch on GPU dtype={dtype}: max |ref - out| = {max_diff:.2e} > atol = {atol:.0e}"
-    )
+    torch.testing.assert_close(out, ref)
 
 
 @pytest.mark.parametrize("chunk_size", [1, 64, 256, 1024, 4096, 16384, 99999999])
@@ -169,25 +136,53 @@ def test_empty_input():
     assert out.dtype == torch.float32
 
 
-def test_gradient_flows_through_slice_assignment():
-    """Verify that PyTorch tracks `out[s:e] = ...` via aten.index_put_ / CopySlices.
+def test_chunked_topk_does_not_save_fp32_vocab_buffers():
+    """Multiple chunks must not keep a full set of FP32 logits alive."""
+    logits = torch.randn(1, 17, 256, dtype=torch.bfloat16, requires_grad=True)
+    ids = torch.randint(256, (1, 17, 4))
+    saved = []
 
-    This is a regression guard for confusion that `torch.empty(...)` plus
-    in-place slice assignment might break autograd. PyTorch's __setitem__
-    dispatches to a differentiable op; `out` becomes non-leaf with
-    grad_fn=CopySlices and gradients propagate correctly.
-    """
-    torch.manual_seed(0)
-    B, T, V, K = 2, 8, 256, 4
-    logits = torch.randn(B, T, V, dtype=torch.float32, requires_grad=True)
-    topk_ids = torch.randint(0, V, (B, T, K))
+    def record(t):
+        if t.dtype == torch.float32:
+            saved.append(t.numel())
+        return t
 
-    out = _chunked_topk_log_probs(logits, topk_ids, chunk_size=4)
-    # After slice assignments, `out` should be a non-leaf tensor tracked by autograd.
-    assert not out.is_leaf, "out should be non-leaf after slice assignment"
-    assert out.requires_grad, "out should have requires_grad=True"
-
+    with torch.autograd.graph.saved_tensors_hooks(record, lambda t: t):
+        out = _chunked_topk_log_probs(logits, ids, chunk_size=4)
+    assert sum(saved) < logits.numel()
     out.sum().backward()
-    assert logits.grad is not None, "gradient should propagate to logits"
-    assert torch.isfinite(logits.grad).all(), "gradient should be finite"
-    assert (logits.grad.abs() > 0).any(), "gradient should be non-zero"
+    assert torch.isfinite(logits.grad).all()
+    assert logits.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("use_task_rewards", [False, True])
+def test_chunked_bf16_tail_preserves_gradient(use_task_rewards):
+    """Rounding both selected log probabilities to BF16 would clamp away the tail."""
+    logits = torch.tensor([0.0, 0.0, -10.0, -10.0], dtype=torch.bfloat16).repeat(1, 3, 1).requires_grad_()
+    offsets = torch.tensor([0, 3])
+    ids = torch.nested.nested_tensor_from_jagged(torch.tensor([[0, 1]]).repeat(3, 1), offsets)
+    teacher = torch.nested.nested_tensor_from_jagged(torch.full((3, 2), 0.4).log(), offsets)
+    config = SimpleNamespace(
+        distillation_loss=SimpleNamespace(
+            use_chunked_topk=True,
+            chunked_topk_chunk_size=2,
+            use_task_rewards=use_task_rewards,
+            use_policy_gradient=False,
+            tail_mass_eps=1e-6,
+        )
+    )
+    result = compute_forward_kl_topk(logits, teacher, ids, config, "thd", include_tail=True)
+    ref_logits = logits.detach().float().requires_grad_()
+    student = ref_logits.softmax(-1)
+    coarse = torch.cat([student[..., :2], student[..., 2:].sum(-1, keepdim=True)], dim=-1)
+    target = torch.tensor([0.4, 0.4, 0.2])
+    expected = (target * (target.log() - coarse.log())).sum(-1)
+    assert (result["student_mass"] < 1).all()
+    torch.testing.assert_close(result["distillation_losses"], expected, rtol=1e-3, atol=1e-4)
+    if use_task_rewards:
+        # The concurrent policy CE backward can reuse the logits as scratch.
+        with torch.no_grad():
+            logits.zero_()
+    result["distillation_losses"].sum().backward()
+    expected.sum().backward()
+    torch.testing.assert_close(logits.grad.float(), ref_logits.grad, rtol=1e-2, atol=1e-4)

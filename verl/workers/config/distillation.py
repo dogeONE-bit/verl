@@ -75,16 +75,12 @@ class DistillationLossConfig(BaseConfig):
     log_prob_min_clamp: Optional[float] = -10.0
     tail_mass_eps: float = 1e-6
 
-    # Chunked top-K log-probs (opt-in, avoids [B, T, V] log_softmax buffer
-    # at long context). Consumed by teacher-top-k forward KL loss modes.
-    # Default ``False`` to preserve short-context performance (chunked path
-    # has ~6x time overhead at N=14K, V=152K). Set ``True`` when hitting OOM
-    # at long context (>=64K tokens, V=152K) where the baseline path OOMs.
+    # FSDP/VeOmni non-fused teacher-top-k KL. For distillation-only updates,
+    # recompute FP32 log probabilities in backward to bound the vocabulary
+    # workspace. With a policy loss, retain the chunks for backward instead.
     use_chunked_topk: bool = False
-    # Tokens per chunk along (B*T) when ``use_chunked_topk=True``. Larger
-    # chunks reduce kernel-launch overhead but increase per-chunk memory;
-    # smaller chunks reduce per-chunk memory but increase kernel-launch
-    # overhead (saved-tensor total stays constant either way).
+    # Packed tokens per chunk. Smaller chunks reduce temporary memory but
+    # increase the number of kernel launches.
     chunked_topk_chunk_size: int = 4096
 
     use_policy_gradient: bool = False
