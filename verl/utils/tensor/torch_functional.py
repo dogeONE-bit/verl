@@ -190,12 +190,16 @@ def logprobs_from_logits_naive(logits: torch.Tensor, labels: torch.Tensor) -> to
     return logpy
 
 
-def logprobs_from_logits_v2(logits: torch.FloatTensor, labels: torch.Tensor) -> torch.Tensor:
-    """Memory-efficient log-probability computation using row-wise processing.
+# Allow up to 128 MiB per vocabulary-sized temporary, including FP32 autocast.
+_PACKED_LOGPROB_CHUNK_BYTES = 128 * 1024**2
 
-    Computes log-probabilities by processing one row at a time to reduce peak
-    memory consumption. Uses logsumexp for float32/float64, falls back to
-    log_softmax for bfloat16 due to numerical stability concerns.
+
+def logprobs_from_logits_v2(logits: torch.FloatTensor, labels: torch.Tensor) -> torch.Tensor:
+    """Memory-efficient log-probability computation for packed and padded logits.
+
+    Reduce packed logits in blocks of tokens and padded logits one sample at
+    a time. Use logsumexp for float32/float64 and log_softmax for lower
+    precision due to numerical stability concerns.
 
     The mathematical identity used is: log_softmax(x_i) = x_i - logsumexp(x)
 
@@ -206,11 +210,32 @@ def logprobs_from_logits_v2(logits: torch.FloatTensor, labels: torch.Tensor) -> 
 
     Returns:
         torch.Tensor: Log-probabilities for target labels.
-
-    Note:
-        This implementation trades compute for memory by iterating over batch
-        dimension, making it suitable for large vocabulary sizes.
     """
+    if logits.ndim == 2:
+        if labels.shape != logits.shape[:-1]:
+            raise ValueError(f"Expected one label per packed token, got {labels.shape} for logits {logits.shape}")
+        # After removing padding the leading dimension counts tokens, not samples.
+        # A Python loop over this dimension launches a separate reduction for every token.
+        row_bytes = max(1, logits.size(-1)) * max(logits.element_size(), 4)
+        chunk_size = max(1, _PACKED_LOGPROB_CHUNK_BYTES // row_bytes)
+        if logits.dtype in (torch.float32, torch.float64):
+            logsumexp = torch.cat([torch.logsumexp(x, dim=-1) for x in logits.split(chunk_size)])
+            return gather_from_labels(logits, labels) - logsumexp
+
+        if logits.size(0) <= chunk_size:
+            return logprobs_from_logits_naive(logits, labels)
+
+        # Gather backward otherwise retains the normalized vocabulary for every chunk.
+        recompute = torch.is_grad_enabled() and logits.requires_grad
+        outputs = []
+        for x, y in zip(logits.split(chunk_size), labels.split(chunk_size), strict=True):
+            if recompute:
+                out = checkpoint(logprobs_from_logits_naive, x, y, use_reentrant=False, preserve_rng_state=False)
+            else:
+                out = logprobs_from_logits_naive(x, y)
+            outputs.append(out)
+        return torch.cat(outputs)
+
     if logits.dtype in [torch.float32, torch.float64]:
         logits_labels = torch.gather(logits, dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
         # loop to reduce peak mem consumption
