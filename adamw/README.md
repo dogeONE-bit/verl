@@ -188,3 +188,7 @@ thresholds and timing arithmetic. It relies on logged summaries for tensors
 removed from scratch. Exit 0 indicates a complete passing replay, 1 indicates
 incomplete or inconsistent evidence and 3 marks a numerical threshold failure.
 Only report measurements from complete passing runs.
+
+[Per-step event times, trajectory diagnostics and per-round measurements](samples.csv)
+include the short, uneven and long inputs. Peak allocations and synchronized
+mean wall times are per round and repeated for each of its 12 steps.
