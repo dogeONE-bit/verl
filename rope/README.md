@@ -34,6 +34,10 @@ python -B "$tools/verify_log.py" --source-dir "$PWD" logs/rope.log
 "${candidate[@]}" python -B -m pytest -q grpo-rope/tests/models/test_tilelang_rope.py
 ```
 
+The replay pins the exact commit tested on the GPU. A [test-only move](https://github.com/dogeONE-bit/verl/commit/0568cb28fc4994fd9ef5c2631c3671244394ae57)
+puts the same six tests under the GPU unit workflow. On the PR branch run
+`python -B -m pytest -q tests/workers/engine/test_tilelang_rope.py`.
+
 ## Timing
 
 A is upstream and B uses the packed QK kernel. Wall time is the synchronized
@@ -59,10 +63,11 @@ distributed scaling, other hardware or statistical significance.
 The separate two-layer GRPO probe ran Qwen3 and Llama under native and math
 SDPA. Each run observed six fused forward calls and two backward calls, including
 checkpoint recomputation. Both rotation outputs and both adjoints matched the
-eager expressions exactly. All six pytest cases passed on the GPU.
+eager expressions exactly. All six pytest cases passed on the test host.
+Four checked forward and backward on CUDA, and two checked per-model dispatch on CPU.
 
 For the full-model untimed first update, pre-step clipped gradients had a
-maximum absolute difference of 3.68e-7 and relative L2 error below 3.71e-7 on
+maximum absolute difference below 3.68e-7 and relative L2 error below 3.71e-7 on
 Qwen3 at 4096 tokens. The other three gradient comparisons were bitwise exact.
 The remaining first-step checks including updated weights matched exactly.
 The timed trajectories used native SDPA. Absolute loss differences were zero,
